@@ -892,14 +892,25 @@ class TestStepProviderOverrideAndMcpValidation:
                 "type": "agent",
                 "output_key": "r1",
                 "prompt": "test",
-                "inference_provider": {"name": "openai", "model": "gpt-4o-mini"},
+                "inference_provider": {
+                    "name": "openai",
+                    "model": "gpt-4o-mini",
+                    "modelConfig": {"temperature": 0},
+                },
             }
-            await wf._handle_agent_step(step, _make_input([step]))
+            workflow_input = _make_input([step])
+            workflow_input.definition["provider"] = {
+                "name": "openai",
+                "model": "gpt-4",
+                "modelConfig": {"maxTokens": 400},
+            }
+            await wf._handle_agent_step(step, workflow_input)
 
         activity_args = mock_execute.call_args_list[0].kwargs["args"][0]
         provider = activity_args["provider"]
         assert provider["name"] == "openai"
         assert provider["model"] == "gpt-4o-mini"
+        assert provider["modelConfig"] == {"temperature": 0, "maxTokens": 400}
         assert provider["credentials_secret"] == "test-key"
 
     @pytest.mark.asyncio

@@ -46,6 +46,15 @@ class MCPServerConfig(BaseModel):
     secret_headers: Optional[dict[str, SecretHeaderRef]] = None
 
 
+class InferenceModelConfig(BaseModel):
+    """Optional model settings in the workflow and sandbox wire format."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    temperature: float | None = Field(default=None, ge=0)
+    maxTokens: int | None = Field(default=None, ge=0)
+
+
 class ProviderConfig(BaseModel):
     """LLM provider configuration for sandbox pods.
 
@@ -66,6 +75,7 @@ class ProviderConfig(BaseModel):
     model: str
     credentials_secret: Optional[str] = None
     model_provider: str | None = None
+    modelConfig: InferenceModelConfig | None = None
 
     @field_validator("credentials_secret")
     @classmethod

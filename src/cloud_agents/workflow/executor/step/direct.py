@@ -42,7 +42,11 @@ from cloud_agents.workflow.executor.step.base import (
 from cloud_agents.workflow.executor.step.native_output import (
     supports_native_output as _supports_native_output,
 )
-from cloud_agents.workflow.executor.step.provider import ensure_credentials_env, to_model_string
+from cloud_agents.workflow.executor.step.provider import (
+    build_model_settings,
+    ensure_credentials_env,
+    to_model_string,
+)
 from cloud_agents.workflow.executor.step.transcript_events import (
     error_transcript_event,
     output_text_of,
@@ -181,7 +185,7 @@ async def _call_llm(
             response = await model_request(
                 model_string,
                 [request],
-                model_settings={"timeout": timeout_seconds},
+                model_settings=build_model_settings(provider, timeout_seconds),
                 model_request_parameters=native_params,
                 instrument=get_instrumentation_settings(),
             )
@@ -217,7 +221,7 @@ async def _call_llm(
         response = await model_request(
             model_string,
             [request],
-            model_settings={"timeout": timeout_seconds},
+            model_settings=build_model_settings(provider, timeout_seconds),
             instrument=get_instrumentation_settings(),
         )
 
@@ -505,7 +509,9 @@ class DirectExecutor(StepExecutor):
                 async with agent.run_stream(
                     user_prompt,
                     message_history=message_history if message_history else None,
-                    model_settings={"timeout": step_input.timeout_seconds},
+                    model_settings=build_model_settings(
+                        step_input.provider, step_input.timeout_seconds
+                    ),
                 ) as streamed:
                     async for delta in streamed.stream_text(delta=True):
                         yield StreamEvent(type="token", data={"delta": delta})
@@ -635,7 +641,9 @@ class DirectExecutor(StepExecutor):
             result = await agent.run(
                 user_prompt,
                 message_history=message_history if message_history else None,
-                model_settings={"timeout": step_input.timeout_seconds},
+                model_settings=build_model_settings(
+                    step_input.provider, step_input.timeout_seconds
+                ),
             )
 
         content = result.output

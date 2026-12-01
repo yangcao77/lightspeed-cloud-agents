@@ -30,6 +30,7 @@ with workflow.unsafe.imports_passed_through():
         chunk_parallel_groups,
         enforce_provider_boundary,
         normalize_workflow_step,
+        resolve_model_config,
         resolve_sandbox_image,
         run_with_retries,
         workflow_defaults_from_definition,
@@ -342,9 +343,10 @@ class AgentWorkflow:
                 workflow_defaults=definition_defaults,
                 step_count=step_count,
             )
-            enforce_provider_boundary(
-                normalized.inference_provider,
-                input.provider.model_dump(),
+            run_provider = input.provider.model_dump()
+            enforce_provider_boundary(normalized.inference_provider, run_provider)
+            model_config = resolve_model_config(
+                run_provider, definition_defaults, normalized.inference_provider
             )
         except ValueError as exc:
             failed_name = step.get("name", "agent")
@@ -378,7 +380,9 @@ class AgentWorkflow:
         # otherwise the winner would silently bind another provider's
         # credentials (cross-provider confusion). Runtime credentials
         # still resolve outside serializable data (pre-#269 contract).
-        activity_provider = input.provider.model_dump()
+        activity_provider = input.provider.model_dump(exclude={"modelConfig"})
+        if model_config:
+            activity_provider["modelConfig"] = model_config
         if normalized.inference_provider is not None:
             activity_provider["name"] = normalized.inference_provider.name
             activity_provider["model"] = normalized.inference_provider.model

@@ -330,9 +330,19 @@ class TestDirectExecutorRun:
 
         assert result.status == "completed"
 
+    @pytest.mark.parametrize(
+        ("config", "expected"),
+        [
+            ({}, {}),
+            (
+                {"modelConfig": {"temperature": 0, "maxTokens": 128}},
+                {"temperature": 0, "max_tokens": 128},
+            ),
+        ],
+    )
     @pytest.mark.asyncio
     async def test_model_request_called_with_correct_model_string(
-        self, mocker: MockerFixture
+        self, mocker: MockerFixture, config: dict, expected: dict
     ) -> None:
         """model_request is called with correct pydantic-ai model string."""
         from cloud_agents.workflow.executor.step.base import StepInput
@@ -352,14 +362,14 @@ class TestDirectExecutorRun:
         await executor.run(
             StepInput(
                 prompt="test",
-                provider={"name": "openai", "model": "gpt-4o", "credentials_secret": "k"},
+                provider={"name": "openai", "model": "gpt-4o", "credentials_secret": "k", **config},
             )
         )
 
         mock_fn.assert_called_once()
         call_args = mock_fn.call_args
         assert call_args[0][0] == "openai:gpt-4o"
-        assert call_args.kwargs["model_settings"]["timeout"] == 600
+        assert call_args.kwargs["model_settings"] == {"timeout": 600, **expected}
 
 
 class TestDirectExecutorDispatch:

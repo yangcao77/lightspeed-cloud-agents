@@ -755,3 +755,48 @@ class TestRemainingReviewFindings:
                     }
                 }
             )
+
+
+def test_model_config_precedence() -> None:
+    """Step settings overlay workflow and run settings one field at a time."""
+    run = {"name": "openai", "model": "m", "modelConfig": {"temperature": 1, "maxTokens": 400}}
+    workflow = {
+        "name": "openai",
+        "model": "m",
+        "credentials_secret": "ref",
+        "modelConfig": {"maxTokens": 200},
+    }
+    step = {"name": "openai", "model": "mini", "modelConfig": {"temperature": 0}}
+    result = build_step_input(
+        _step(inference_provider=step), {"provider": run}, {"provider": workflow}
+    )
+    assert result.provider == {
+        "name": "openai",
+        "model": "mini",
+        "credentials_secret": "ref",
+        "modelConfig": {"temperature": 0, "maxTokens": 200},
+    }
+    assert build_step_input(_step(), {"provider": run}, {"provider": workflow}).provider[
+        "modelConfig"
+    ] == {"temperature": 1, "maxTokens": 200}
+    assert (
+        build_step_input(_step(), {"provider": run}).provider["modelConfig"] == run["modelConfig"]
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"temperature": float("nan")},
+        {"temperature": -0.1},
+        {"temperature": True},
+        {"maxTokens": -1},
+        {"maxTokens": 2.5},
+        {"maxTokens": "2"},
+        {"timeout": 1},
+    ],
+)
+def test_model_config_rejects_invalid_values(bad: dict) -> None:
+    """Reject malformed and unsupported settings at workflow validation."""
+    with pytest.raises(ValueError, match="modelConfig"):
+        validate_inference_provider({"name": "openai", "model": "m", "modelConfig": bad})

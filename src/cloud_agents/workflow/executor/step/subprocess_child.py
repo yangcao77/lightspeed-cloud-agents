@@ -36,6 +36,7 @@ from cloud_agents.workflow.executor.step.native_output import (
     supports_native_output as _supports_native_output,
 )
 from cloud_agents.workflow.executor.step.provider import (
+    build_model_settings,
     ensure_credentials_env,
     to_model_string,
 )
@@ -288,7 +289,7 @@ async def _run_with_agent(
         timeout_seconds = input_data.get("timeout_seconds", 600)
         result = await agent.run(
             user_content,
-            model_settings={"timeout": timeout_seconds},
+            model_settings=build_model_settings(provider, timeout_seconds),
         )
 
     content = result.output
@@ -349,7 +350,7 @@ async def _run_model_request(input_data: dict[str, Any]) -> dict[str, Any]:
             response = await model_request(
                 model_string,
                 [request],
-                model_settings={"timeout": timeout_seconds},
+                model_settings=build_model_settings(provider, timeout_seconds),
                 model_request_parameters=native_params,
                 instrument=get_instrumentation_settings(),
             )
@@ -374,7 +375,7 @@ async def _run_model_request(input_data: dict[str, Any]) -> dict[str, Any]:
         response = await model_request(
             model_string,
             [request],
-            model_settings={"timeout": timeout_seconds},
+            model_settings=build_model_settings(provider, timeout_seconds),
             instrument=get_instrumentation_settings(),
         )
 

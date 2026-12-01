@@ -2061,7 +2061,12 @@ class TestOutputSchemaForwarding:
                     "output_schema": schema,
                 },
                 "workflow_id": "wf-1",
-                "provider": {"name": "openai", "model": "gpt-4", "credentials_secret": "k"},
+                "provider": {
+                    "name": "openai",
+                    "model": "gpt-4",
+                    "credentials_secret": "k",
+                    "modelConfig": {"maxTokens": 400},
+                },
                 "sandbox_image": "sandbox:latest",
                 "context": {},
             },
@@ -2070,6 +2075,7 @@ class TestOutputSchemaForwarding:
 
         post_call = mock_client_instance.post.call_args
         body = post_call[1]["json"]
+        assert body["modelConfig"] == {"maxTokens": 400}
         assert body["outputSchema"] == schema
 
 

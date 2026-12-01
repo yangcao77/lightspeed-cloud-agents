@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, field_validat
 
 from cloud_agents.spawner.base import SpawnConfig
 from cloud_agents.workflow.core.execution import InferenceProviderSpec
-from cloud_agents.workflow.core.models import MCPServerConfig
+from cloud_agents.workflow.core.models import InferenceModelConfig, MCPServerConfig
 from cloud_agents.workflow.core.permissions import PermissionScope
 
 
@@ -112,6 +112,7 @@ class ProviderSpec(BaseModel):
 
     name: str
     model: str
+    modelConfig: InferenceModelConfig | None = None
     credentials_secret: Optional[str] = None
 
     @field_validator("credentials_secret")

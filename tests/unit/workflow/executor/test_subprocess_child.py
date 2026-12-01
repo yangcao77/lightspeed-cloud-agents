@@ -32,7 +32,7 @@ class TestSubprocessChildMain:
         mock_response.text = '{"severity": "high"}'
         mock_response.usage = RequestUsage(input_tokens=50, output_tokens=20)
 
-        mocker.patch(
+        request = mocker.patch(
             "cloud_agents.workflow.executor.step.subprocess_child.model_request",
             new_callable=AsyncMock,
             return_value=mock_response,
@@ -45,7 +45,11 @@ class TestSubprocessChildMain:
             "prompt": "Classify this alert",
             "system_prompt": "You are a security analyst.",
             "output_schema": {"type": "object"},
-            "provider": {"name": "openai", "model": "gpt-4o", "credentials_secret": "k"},
+            "provider": {
+                "name": "openai",
+                "model": "gpt-4o",
+                "modelConfig": {"temperature": 0.2, "maxTokens": 1024},
+            },
             "context": {},
             "step_name": "triage",
         }
@@ -67,6 +71,11 @@ class TestSubprocessChildMain:
         assert result["output"] == {"severity": "high"}
         assert result["input_tokens"] == 50
         assert result["output_tokens"] == 20
+        assert request.call_args.kwargs["model_settings"] == {
+            "timeout": 600,
+            "temperature": 0.2,
+            "max_tokens": 1024,
+        }
         assert "duration_ms" in result
 
     def test_credentials_resolved(self, mocker: MockerFixture) -> None:

@@ -412,6 +412,8 @@ async def _run_step_inner(
             }
             if instructions := step.get("instructions"):
                 request_body["systemPrompt"] = instructions
+            if model_config := provider.get("modelConfig"):
+                request_body["modelConfig"] = model_config
             if output_schema := step.get("output_schema"):
                 request_body["outputSchema"] = output_schema
             if permissions.get("allowed_tools"):

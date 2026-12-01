@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pydantic_ai.settings import ModelSettings
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +38,17 @@ _PROVIDER_ENV_KEYS: dict[str, str] = {
     "gemini": "GOOGLE_API_KEY",
     "azure": "AZURE_OPENAI_API_KEY",
 }
+
+
+def build_model_settings(provider: dict[str, Any], timeout_seconds: int) -> ModelSettings:
+    """Translate the selected workflow settings to pydantic-ai request settings."""
+    settings: ModelSettings = {"timeout": timeout_seconds}
+    config = provider.get("modelConfig") or {}
+    if config.get("temperature") is not None:
+        settings["temperature"] = config["temperature"]
+    if config.get("maxTokens") is not None:
+        settings["max_tokens"] = config["maxTokens"]
+    return settings
 
 
 def to_model_string(provider: dict[str, Any]) -> str:

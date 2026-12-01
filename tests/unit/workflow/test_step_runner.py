@@ -301,9 +301,11 @@ class TestRunStep:
 
         from cloud_agents.workflow.core.step_runner import run_step
 
+        step_input["provider"]["modelConfig"] = {"temperature": 0}
         await run_step(step_input, spawner=mock_spawner, attempt=1)
 
         mock_client.post.assert_called_once()
+        assert mock_client.post.call_args.kwargs["json"]["modelConfig"] == {"temperature": 0}
         post_headers = mock_client.post.call_args.kwargs["headers"]
         assert post_headers["traceparent"] == "00-aaaa-bbbb-01"
 

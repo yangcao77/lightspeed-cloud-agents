@@ -80,7 +80,7 @@ from cloud_agents.spawner.base import SpawnConfig
 from cloud_agents.spawner.lifetime import DEFAULT_STEP_TIMEOUT_SECONDS
 from cloud_agents.workflow.core.interpolation import interpolate
 from cloud_agents.workflow.core.mcp_resolver import resolve_mcp_servers
-from cloud_agents.workflow.core.models import MCPServerConfig
+from cloud_agents.workflow.core.models import InferenceModelConfig, MCPServerConfig
 from cloud_agents.workflow.core.permissions import PermissionScope
 from cloud_agents.workflow.core.state import StepResult as CoreStepResult
 from cloud_agents.workflow.core.state import WorkflowState
@@ -116,6 +116,7 @@ class InferenceProviderSpec(BaseModel):
 
     name: str = Field(min_length=1)
     model: str = Field(min_length=1)
+    modelConfig: InferenceModelConfig | None = None
 
 
 class AgentExecutionSpec(BaseModel):
@@ -680,11 +681,13 @@ def inference_spec_from_provider_config(
     Raises:
         ValueError: If the provider name is not approved.
     """
-    allowed_keys = {"name", "model", "credentials_secret", "model_provider"}
+    allowed_keys = {"name", "model", "modelConfig", "credentials_secret", "model_provider"}
     unknown_keys = set(raw) - allowed_keys
     if unknown_keys:
         raise ValueError("unknown provider fields: " + ", ".join(sorted(unknown_keys)))
-    return validate_inference_provider({"name": raw.get("name"), "model": raw.get("model")})
+    return validate_inference_provider(
+        {key: value for key, value in raw.items() if key in ("name", "model", "modelConfig")}
+    )
 
 
 def _is_secret_key(key: str) -> bool:
@@ -711,6 +714,24 @@ def _as_mapping(value: Any) -> dict[str, Any]:
     if hasattr(value, "model_dump"):
         return value.model_dump()
     return dict(value)
+
+
+def resolve_model_config(
+    run_provider: dict[str, Any],
+    workflow_defaults: dict[str, Any] | None,
+    selected: InferenceProviderSpec | None,
+) -> dict[str, Any]:
+    """Merge supplied settings for the selected provider, with step settings taking precedence."""
+    name = selected.name if selected else run_provider.get("name")
+    settings: dict[str, Any] = {}
+    definition_provider = _as_mapping((workflow_defaults or {}).get("provider") or {})
+    for provider in (run_provider, definition_provider):
+        if provider.get("name") == name and provider.get("modelConfig") is not None:
+            config = InferenceModelConfig.model_validate(provider["modelConfig"])
+            settings.update(config.model_dump(exclude_none=True))
+    if selected and selected.modelConfig:
+        settings.update(selected.modelConfig.model_dump(exclude_none=True))
+    return settings
 
 
 def resolve_sandbox_image(
@@ -1338,6 +1359,10 @@ def build_step_input(
         "name": provider_name,
         "model": provider_model,
     }
+    if settings := resolve_model_config(
+        run_provider, workflow_defaults, normalized.inference_provider
+    ):
+        provider_payload["modelConfig"] = settings
     if credentials_secret:
         # Reference only (secret name / env var key) for the pre-#269
         # ensure_credentials_env execution path -- never a secret value.

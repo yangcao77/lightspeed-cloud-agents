@@ -1,5 +1,39 @@
 {
   "$defs": {
+    "InferenceModelConfig": {
+      "additionalProperties": false,
+      "description": "Optional model settings in the workflow and sandbox wire format.",
+      "properties": {
+        "temperature": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature"
+        },
+        "maxTokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maxtokens"
+        }
+      },
+      "title": "InferenceModelConfig",
+      "type": "object"
+    },
     "InferenceProviderSpec": {
       "additionalProperties": false,
       "description": "LLM/inference provider selection for an agent step.\n\nSpecifically the LLM/inference provider. MCP servers, execution\nbackends, and identity providers remain separate types -- do not\nintroduce a generic provider hierarchy here.\n\nAttributes:\n    name: Approved provider-profile/catalog key (not an arbitrary\n        free-form provider or environment selection; the catalog is\n        enforced stack-side).\n    model: Model identifier.",
@@ -13,6 +47,17 @@
           "minLength": 1,
           "title": "Model",
           "type": "string"
+        },
+        "modelConfig": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InferenceModelConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -158,6 +203,17 @@
         "model": {
           "title": "Model",
           "type": "string"
+        },
+        "modelConfig": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InferenceModelConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "credentials_secret": {
           "anyOf": [
