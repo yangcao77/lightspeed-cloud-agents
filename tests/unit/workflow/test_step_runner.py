@@ -82,7 +82,7 @@ class TestRunStep:
 
         result = await run_step(step_input, spawner=mock_spawner, attempt=1)
         assert result["status"] == "completed"
-        assert result["output"]["summary"] == "done"
+        assert result["output"] == {"response": "done", "summary": "done"}
 
     @pytest.mark.asyncio
     async def test_run_step_no_temporal_imports(self) -> None:

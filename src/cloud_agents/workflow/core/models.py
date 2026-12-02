@@ -263,6 +263,23 @@ class StepTranscript(BaseModel):
         return TranscriptEvent(ts=event.ts, type=event.type, data=data)
 
 
+def sandbox_step_output(
+    data: dict[str, Any], output_schema: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Convert a successful sandbox HTTP result into workflow step output."""
+    nested = data.get("output") or {}
+    output = dict(nested) if isinstance(nested, dict) else {"raw": nested}
+    output.update({k: v for k, v in data.items() if k not in ("success", "output", "summary")})
+    if summary := data.get("summary"):
+        output["summary"] = summary
+
+    # The HTTP API places plain text in summary. Preserve schema-defined
+    # results and fields returned by agents that produce structured output.
+    if not output_schema and output.keys() == {"summary"} and isinstance(output["summary"], str):
+        output["response"] = output["summary"]
+    return output
+
+
 class StepResult(BaseModel):
     """Result of a single workflow step.
 

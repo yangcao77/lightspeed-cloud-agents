@@ -47,6 +47,7 @@ from cloud_agents.workflow.core.models import (
     StepTranscript,
     TranscriptEvent,
     normalize_transcript_events,
+    sandbox_step_output,
 )
 from cloud_agents.workflow.executor.middleware import TranscriptMiddleware, apply_middleware
 from cloud_agents.workflow.executor.step.base import StepInput
@@ -547,7 +548,8 @@ async def _run_sandbox_step_inner(
 
     if spawner is None:
         logger.info("No spawner configured — returning stub result for '%s'", step_name)
-        return {"status": "completed", "output": {"summary": f"executed-{step_name}"}}
+        answer = f"executed-{step_name}"
+        return {"status": "completed", "output": {"response": answer, "summary": answer}}
 
     logger.info("Running sandbox step '%s' (pod=%s)", step_name, pod_name)
     emit_audit(
@@ -762,15 +764,9 @@ async def _run_sandbox_step_inner(
                 }
 
             _circuit_breaker.record_success(provider_name)
-            output = data.get("output", {})
-            for k, v in data.items():
-                if k not in ("success", "output", "summary"):
-                    output[k] = v
-            if summary := data.get("summary"):
-                output["summary"] = summary
             return {
                 "status": "completed",
-                "output": output,
+                "output": sandbox_step_output(data, step.get("output_schema")),
                 "transcript": transcript_dict,
             }
         except asyncio.CancelledError:

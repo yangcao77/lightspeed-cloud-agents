@@ -46,7 +46,26 @@ class TestRunSandboxStep:
     """Tests for the sandbox step activity."""
 
     @pytest.mark.asyncio
-    async def test_success_returns_completed(self, mocker: MockerFixture) -> None:
+    @pytest.mark.parametrize(
+        ("payload", "schema", "expected"),
+        [
+            (
+                {"summary": "full answer"},
+                None,
+                {"response": "full answer", "summary": "full answer"},
+            ),
+            (
+                {"summary": "short", "response": "full"},
+                None,
+                {"summary": "short", "response": "full"},
+            ),
+            ({"summary": "short", "score": 4}, None, {"summary": "short", "score": 4}),
+            ({"summary": "short"}, {"type": "object"}, {"summary": "short"}),
+        ],
+    )
+    async def test_success_returns_completed(
+        self, mocker: MockerFixture, payload: dict, schema: dict | None, expected: dict
+    ) -> None:
         """Successful sandbox call returns completed status."""
         mock_spawner = mocker.AsyncMock()
         mock_spawner.spawn.return_value = "http://pod-1:8080"
@@ -54,10 +73,7 @@ class TestRunSandboxStep:
 
         mock_response = mocker.MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "success": True,
-            "output": {"summary": "diagnosed ok"},
-        }
+        mock_response.json.return_value = {"success": True, **payload}
 
         mock_http = mocker.patch(
             "cloud_agents.workflow.executor.temporal.activities.httpx.AsyncClient",
@@ -71,7 +87,12 @@ class TestRunSandboxStep:
 
         result = await run_sandbox_step(
             {
-                "step": {"name": "diag", "prompt": "diagnose", "output_key": "r1"},
+                "step": {
+                    "name": "diag",
+                    "prompt": "diagnose",
+                    "output_key": "r1",
+                    "output_schema": schema,
+                },
                 "workflow_id": "wf-1",
                 "provider": {
                     "name": "openai",
@@ -85,7 +106,7 @@ class TestRunSandboxStep:
         )
 
         assert result["status"] == "completed"
-        assert result["output"]["summary"] == "diagnosed ok"
+        assert result["output"] == expected
         mock_spawner.destroy.assert_called_once()
 
     @pytest.mark.asyncio

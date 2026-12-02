@@ -41,15 +41,18 @@ POST /v1/agent/run
 
 ### Success (HTTP 200)
 
+For a plain-text answer the sandbox returns:
+
 ```json
-{
-  "success": true,
-  "output": {
-    "summary": "string — human-readable result",
-    ...
-  }
-}
+{"success": true, "summary": "The full answer"}
 ```
+
+For a workflow step with output key `result`, read that answer from
+`steps.result.output.response` in all three execution modes. Sandbox steps
+also retain `steps.result.output.summary` for existing consumers. The runner
+accepts both a top-level `summary` and one nested under `output`. A step with
+a declared output schema or additional structured fields retains its own output
+shape and any explicit `response` value.
 
 ### Application Failure (HTTP 200)
 
