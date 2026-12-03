@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import ssl
+from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
 import httpx
@@ -133,6 +134,33 @@ async def _collect_transcript(
     return StepTranscript(step_name=step_name, events=events)
 
 
+async def _stream_run(
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    on_text: Callable[[str], Awaitable[None]],
+) -> tuple[int, dict[str, Any]]:
+    """Read text deltas and the final run envelope from a single HTTP request."""
+    async with client.stream(
+        "POST", url, json=body, headers={**headers, "Accept": "application/x-ndjson"}
+    ) as response:
+        if response.status_code == 502:
+            return 502, {}
+        response.raise_for_status()
+        if response.headers.get("content-type", "").split(";")[0] == "application/json":
+            # Sandboxes predating streaming return their normal result on this request.
+            await response.aread()
+            return response.status_code, response.json()
+        async for line in response.aiter_lines():
+            frame = json.loads(line)
+            if frame["type"] == "result":
+                return frame["status"], frame["body"]
+            if frame["type"] == "token":
+                await on_text(frame["delta"])
+    raise RuntimeError("Sandbox stream ended without a result")
+
+
 async def run_step(
     input: dict[str, Any],
     *,
@@ -140,6 +168,7 @@ async def run_step(
     transcript_store: Optional[Any] = None,
     attempt: int = 1,
     on_progress: Optional[Any] = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Run a single agent step in a sandbox container.
 
@@ -149,6 +178,7 @@ async def run_step(
         transcript_store: Optional store for persisting agent transcripts.
         attempt: Retry attempt number (affects pod name for idempotency).
         on_progress: Optional async callback for progress events.
+        on_text: Request streamed HTTP output and forward each provider text delta.
 
     Returns:
         Dict with status, output, and optional transcript.
@@ -167,6 +197,7 @@ async def run_step(
             transcript_store=transcript_store,
             attempt=attempt,
             on_progress=on_progress,
+            on_text=on_text,
         )
 
 
@@ -177,6 +208,7 @@ async def _run_step_inner(
     transcript_store: Optional[Any] = None,
     attempt: int = 1,
     on_progress: Optional[Any] = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Inner implementation — no tracing wrapper."""
     step = input["step"]
@@ -453,13 +485,21 @@ async def _run_step_inner(
                         _stream_progress(spawner, sandbox_id, on_progress)
                     )
 
-            async def _run_call() -> httpx.Response:
+            async def _run_call() -> tuple[int, dict[str, Any]]:
                 async with httpx.AsyncClient(**client_kwargs) as client:
                     try:
-                        return await client.post(
-                            f"{endpoint}/v1/agent/run",
+                        url = f"{endpoint}/v1/agent/run"
+                        if on_text is not None:
+                            return await _stream_run(
+                                client, url, request_body, http_headers, on_text
+                            )
+                        response = await client.post(
+                            url,
                             json=request_body,
                             headers=http_headers or None,
+                        )
+                        return response.status_code, (
+                            {} if response.status_code == 502 else response.json()
                         )
                     except (ssl.SSLError, httpx.ConnectError) as tls_exc:
                         emit_audit(
@@ -481,7 +521,9 @@ async def _run_step_inner(
                 try:
                     # Covers the client's close too, and abandons a close that
                     # ignores cancellation; httpx's own timeout is per read.
-                    response = await await_within(_run_call(), http_timeout, what="Agent run")
+                    status_code, data = await await_within(
+                        _run_call(), http_timeout, what="Agent run"
+                    )
                 except TimeoutError:
                     ls_sandbox_timeout_total.labels(step_name=step_name, reason="timeout").inc()
                     emit_audit(
@@ -497,13 +539,11 @@ async def _run_step_inner(
                 if progress_task is not None:
                     await cancel_within(progress_task, what=f"Progress stream for '{step_name}'")
 
-            if response.status_code == 502:
+            if status_code == 502:
                 _circuit_breaker.record_failure(provider_name)
                 raise RuntimeError(
                     f"Infrastructure error from sandbox (HTTP 502) for step '{step_name}'",
                 )
-
-            data = response.json()
 
             transcript = await _collect_transcript(endpoint, step_name, client_kwargs, http_headers)
 

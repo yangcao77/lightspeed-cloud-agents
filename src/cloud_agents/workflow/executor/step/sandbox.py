@@ -6,11 +6,20 @@ This is the spawn: ephemeral implementation.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from cloud_agents.workflow.executor.step.base import StepExecutor, StepInput, StepResult
+from anyio import create_memory_object_stream
+
+from cloud_agents.workflow.executor.step.base import (
+    StepExecutor,
+    StepInput,
+    StepResult,
+    StreamEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +92,37 @@ class SandboxExecutor(StepExecutor):
         Raises:
             ValueError: If no spawner is configured.
         """
+        return await self._run(step_input)
+
+    async def run_stream(self, step_input: StepInput) -> AsyncIterator[StreamEvent]:
+        """Forward sandbox text deltas while the step is running."""
+        send, receive = create_memory_object_stream[str](1)
+
+        async def produce() -> StepResult:
+            async with send:
+                return await self._run(step_input, on_text=send.send)
+
+        task = asyncio.create_task(produce())
+        try:
+            async with receive:
+                async for delta in receive:
+                    yield StreamEvent(type="token", data={"delta": delta})
+            try:
+                result = await task
+            except Exception as exc:  # noqa: BLE001 -- run_stream represents failures as events.
+                result = StepResult(status="failed", error=str(exc))
+            if result.status == "failed":
+                yield StreamEvent(type="error", data={"error": result.error}, result=result)
+            else:
+                yield StreamEvent(type="complete", result=result)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _run(
+        self, step_input: StepInput, on_text: Callable[[str], Awaitable[None]] | None = None
+    ) -> StepResult:
+        """Execute one sandbox lifecycle and retain the final output and usage."""
         if self._spawner is None:
             raise ValueError(
                 f"Step '{step_input.step_name}' requires spawn: ephemeral but no "
@@ -117,6 +157,7 @@ class SandboxExecutor(StepExecutor):
             spawner=self._spawner,
             transcript_store=self._transcript_store,
             attempt=step_input.attempt,
+            on_text=on_text,
         )
         duration_ms = (time.monotonic_ns() // 1_000_000) - start_ms
 

@@ -16,7 +16,8 @@ import os
 import re
 import sys
 import time
-from typing import Any
+from dataclasses import asdict
+from typing import Any, TextIO
 
 from opentelemetry import context as otel_context
 from pydantic_ai import Agent
@@ -56,6 +57,13 @@ _TOOLS_MODULE_ENV = "CLOUD_AGENTS_TOOLS_MODULE"
 
 def main() -> None:
     """Entry point for subprocess child."""
+    stream_output = None
+    if sys.argv[1:] == ["--stream"]:
+        # Reserve the original stdout for protocol frames. Even native libraries
+        # and tools writing to fd 1 must not inject data into the event stream.
+        stream_output = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+
     init_tracing("workflow-runner")
 
     # Attach the parent's trace context (injected by subprocess_exec.py) so
@@ -72,11 +80,24 @@ def main() -> None:
     if tools_module:
         input_data["tools_module"] = tools_module
 
+    if stream_output is not None:
+        with stream_output:
+            asyncio.run(_write_stream(input_data, stream_output))
+        return
+
     start = time.monotonic()
+    result = asyncio.run(_run_result(input_data))
+    result["duration_ms"] = int((time.monotonic() - start) * 1000)
+    sys.stdout.write(json.dumps(result))
+    sys.stdout.flush()
+
+
+async def _run_result(input_data: dict[str, Any]) -> dict[str, Any]:
+    """Capture execution errors in the same result format for both transports."""
     try:
-        result = asyncio.run(_run(input_data))
+        return await _run(input_data)
     except Exception as exc:
-        result = {
+        return {
             "status": "failed",
             "error": str(exc),
             "output": None,
@@ -85,9 +106,37 @@ def main() -> None:
             "output_tokens": 0,
         }
 
-    result["duration_ms"] = int((time.monotonic() - start) * 1000)
-    sys.stdout.write(json.dumps(result))
-    sys.stdout.flush()
+
+async def _write_stream(input_data: dict[str, Any], output: TextIO) -> None:
+    """Run the step once, flushing each event to the parent's protocol pipe."""
+    from cloud_agents.workflow.executor.step.base import (
+        StepInput,
+        StepMetadata,
+        StepResult,
+        StreamEvent,
+    )
+    from cloud_agents.workflow.executor.step.direct import DirectExecutor
+
+    if input_data.get("output_schema"):
+        # Preserve the child's native output negotiation, parsing and transcript.
+        result = StepResult(**(await _run_result(input_data)))
+        event = (
+            StreamEvent(type="error", data={"error": result.error}, result=result)
+            if result.status == "failed"
+            else StreamEvent(type="complete", result=result)
+        )
+        print(json.dumps(asdict(event)), file=output, flush=True)
+        return
+
+    step_input = StepInput(**input_data)
+    if input_data.get("metadata") is not None:
+        step_input.metadata = StepMetadata(**input_data["metadata"])
+    # Local-mode prompts flatten prior outputs before the execution context.
+    step_input.prompt = _build_user_content(input_data)
+    step_input.context = {}
+    step_input.execution_context = {}
+    async for event in DirectExecutor().run_stream(step_input):
+        print(json.dumps(asdict(event)), file=output, flush=True)
 
 
 async def _run(input_data: dict[str, Any]) -> dict[str, Any]:

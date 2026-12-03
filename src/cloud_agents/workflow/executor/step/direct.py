@@ -19,14 +19,17 @@ from typing import Any
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities.instrumentation import Instrumentation
-from pydantic_ai.direct import model_request
+from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.mcp import MCPToolset, StreamableHttpTransport
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
     TextPart,
+    TextPartDelta,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -422,31 +425,34 @@ class DirectExecutor(StepExecutor):
     async def run_stream(self, step_input: StepInput) -> AsyncIterator[StreamEvent]:
         """Stream step execution events with real token deltas.
 
-        When the step has tools, MCP servers, or conversation context,
-        uses Agent.run_stream() for true token-by-token streaming.
-        Otherwise falls back to the default implementation which calls
-        run() and yields a single complete event.
-
-        Parameters:
-            step_input: Step execution input.
-
-        Yields:
-            StreamEvent instances (token deltas followed by complete/error).
+        Plain text requests stream directly from the provider. Requests for a
+        native output schema retain their structured output negotiation.
         """
-        has_conversation = _has_conversation_context(step_input.context)
-        skills_cap_probe = (
-            get_skills_capability(include=step_input.allowed_skills)
-            if step_input.allowed_skills is not None
-            else None
-        )
-        if not (step_input.tools or step_input.mcp_servers or skills_cap_probe or has_conversation):
-            async for event in super().run_stream(step_input):
-                yield event
-            return
-
         start_ms = time.monotonic_ns() // 1_000_000
 
         try:
+            skills_cap = (
+                get_skills_capability(include=step_input.allowed_skills)
+                if step_input.allowed_skills is not None
+                else None
+            )
+            if not (
+                step_input.tools
+                or step_input.mcp_servers
+                or skills_cap
+                or _has_conversation_context(step_input.context)
+            ):
+                if step_input.output_schema:
+                    result = await self._run_model_request(step_input, start_ms)
+                    yield StreamEvent(type="complete", result=result)
+                else:
+                    async with contextlib.aclosing(
+                        self._stream_model_request(step_input, start_ms)
+                    ) as events:
+                        async for event in events:
+                            yield event
+                return
+
             if step_input.tools_module:
                 from cloud_agents.workflow.executor.step.tools import load_tools_module
 
@@ -490,11 +496,6 @@ class DirectExecutor(StepExecutor):
                     active_toolsets.append(active_ts)
 
                 capabilities = [Instrumentation(settings=get_instrumentation_settings())]
-                skills_cap = (
-                    get_skills_capability(include=step_input.allowed_skills)
-                    if step_input.allowed_skills is not None
-                    else None
-                )
                 if skills_cap:
                     capabilities.append(skills_cap)
 
@@ -513,7 +514,7 @@ class DirectExecutor(StepExecutor):
                         step_input.provider, step_input.timeout_seconds
                     ),
                 ) as streamed:
-                    async for delta in streamed.stream_text(delta=True):
+                    async for delta in streamed.stream_text(delta=True, debounce_by=None):
                         yield StreamEvent(type="token", data={"delta": delta})
 
                     output_text = await streamed.get_output()
@@ -703,10 +704,46 @@ class DirectExecutor(StepExecutor):
             output_schema=step_input.output_schema,
         )
 
-        content = llm_result["content"]
-        input_tokens = llm_result["input_tokens"]
-        output_tokens = llm_result["output_tokens"]
+        return self._model_result(step_input, start_ms, **llm_result)
 
+    async def _stream_model_request(
+        self, step_input: StepInput, start_ms: int
+    ) -> AsyncIterator[StreamEvent]:
+        """Stream only visible text and build the result from the same model request."""
+        ensure_credentials_env(step_input.provider)
+        request = ModelRequest.user_text_prompt(
+            _build_user_prompt(step_input), instructions=step_input.system_prompt
+        )
+        async with model_request_stream(
+            to_model_string(step_input.provider),
+            [request],
+            model_settings=build_model_settings(step_input.provider, step_input.timeout_seconds),
+            instrument=get_instrumentation_settings(),
+        ) as response:
+            seen_text = False
+            async for event in response:
+                if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                    delta = event.part.content
+                    if seen_text and event.previous_part_kind != "text":
+                        delta = "\n\n" + delta
+                    seen_text = True
+                elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                    delta = event.delta.content_delta
+                else:
+                    continue
+                if delta:
+                    yield StreamEvent(type="token", data={"delta": delta})
+            final = response.get()
+        result = self._model_result(
+            step_input, start_ms, final.text, final.usage.input_tokens, final.usage.output_tokens
+        )
+        yield StreamEvent(type="complete", result=result)
+
+    @staticmethod
+    def _model_result(
+        step_input: StepInput, start_ms: int, content: Any, input_tokens: int, output_tokens: int
+    ) -> StepResult:
+        """Construct the terminal result of a single model request."""
         output = _parse_output(content, step_input.output_schema)
 
         duration_ms = (time.monotonic_ns() // 1_000_000) - start_ms

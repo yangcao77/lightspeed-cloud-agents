@@ -1588,10 +1588,59 @@ class TestDirectExecutorStreaming:
         assert complete_events[0].result.output_tokens == 30
 
     @pytest.mark.asyncio
-    async def test_run_stream_without_tools_yields_single_complete(
+    async def test_plain_text_stream_arrives_before_model_finishes(
         self, mocker: MockerFixture
     ) -> None:
-        """run_stream() without tools falls back to default (single complete event)."""
+        """A gated model exposes visible text and usage without repeating the request."""
+        import asyncio
+
+        from pydantic_ai.models.function import DeltaThinkingPart, FunctionModel
+
+        from cloud_agents.workflow.executor.step.base import StepInput
+        from cloud_agents.workflow.executor.step.direct import DirectExecutor
+
+        release = asyncio.Event()
+        calls = 0
+
+        async def gated_model(messages, info):
+            nonlocal calls
+            calls += 1
+            assert info.model_settings["temperature"] == 0.2
+            assert info.model_settings["max_tokens"] == 50
+            assert info.instructions == "Be helpful"
+            yield {0: DeltaThinkingPart(content="private reasoning")}
+            yield "Hello"
+            await release.wait()
+            yield " world"
+
+        model = FunctionModel(stream_function=gated_model)
+        mocker.patch(
+            "cloud_agents.workflow.executor.step.direct.to_model_string", return_value=model
+        )
+        stream = DirectExecutor().run_stream(
+            StepInput(
+                prompt="test",
+                system_prompt="Be helpful",
+                provider={"name": "openai", "modelConfig": {"temperature": 0.2, "maxTokens": 50}},
+            )
+        )
+        async with asyncio.timeout(5):
+            assert (await anext(stream)).data == {"delta": "Hello"}
+            release.set()
+            second, terminal = [event async for event in stream]
+        assert second.data == {"delta": " world"}
+        assert calls == 1
+        assert terminal.type == "complete"
+        assert terminal.result.output == {"response": "Hello world"}
+        assert terminal.result.input_tokens > 0
+        assert terminal.result.output_tokens > 0
+        assert terminal.result.transcript[0]["data"]["text"] == "Hello world"
+
+    @pytest.mark.asyncio
+    async def test_run_stream_with_native_schema_yields_single_complete(
+        self, mocker: MockerFixture
+    ) -> None:
+        """A native structured output request retains the non-streaming schema path."""
         from cloud_agents.workflow.executor.step.base import StepInput, StreamEvent
         from cloud_agents.workflow.executor.step.direct import DirectExecutor
 
@@ -1610,6 +1659,7 @@ class TestDirectExecutorStreaming:
         async for event in executor.run_stream(
             StepInput(
                 prompt="test",
+                output_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
                 provider={"name": "openai", "model": "gpt-4o", "credentials_secret": "k"},
             )
         ):

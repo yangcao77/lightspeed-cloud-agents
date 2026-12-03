@@ -24,6 +24,7 @@ from cloud_agents.workflow.executor.base import (
     WorkflowStatus,
 )
 from cloud_agents.workflow.executor.graph_translator import (
+    TextCallback,
     WorkflowGraphState,
     build_graph,
 )
@@ -64,11 +65,12 @@ class LocalWorkflowRunner(WorkflowRunner):
         self._running: dict[str, asyncio.Task] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
-    async def start(self, input: dict[str, Any]) -> str:
+    async def start(self, input: dict[str, Any], *, on_text: TextCallback | None = None) -> str:
         """Start a new workflow execution.
 
         Translates the YAML definition to a pydantic-graph, persists
-        initial state, and launches async execution.
+        initial state, and launches async execution. An optional in-process
+        callback receives (output_key, attempt, delta) for each streamed token.
         """
         workflow_id = input.get("workflow_id") or f"wf-{uuid.uuid4().hex[:12]}"
         definition = input["definition"]
@@ -114,6 +116,7 @@ class LocalWorkflowRunner(WorkflowRunner):
             approval_policy=input.get("approval_policy"),
             user_id=input.get("user_id"),
             session_id=input.get("session_id"),
+            on_text=on_text,
         )
 
         task = asyncio.create_task(

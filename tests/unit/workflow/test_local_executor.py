@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -87,6 +89,65 @@ class TestLocalWorkflowRunnerStart:
 
         wf_id = await executor.start(input_data)
         assert wf_id.startswith("wf-")
+
+    @pytest.mark.asyncio
+    async def test_stream_forwards_deltas_before_completion(
+        self, mock_store: AsyncMock, mocker: MockerFixture
+    ) -> None:
+        """A streamed step forwards live text per attempt and persists its terminal result."""
+        from cloud_agents.workflow.executor.local.executor import LocalWorkflowRunner
+        from cloud_agents.workflow.executor.step.base import StepInput, StepResult, StreamEvent
+
+        transcript_store = mocker.AsyncMock()
+        runner = LocalWorkflowRunner(run_state_store=mock_store, transcript_store=transcript_store)
+        finish_step = asyncio.Event()
+        chunks: asyncio.Queue[tuple[str, int, str]] = asyncio.Queue()
+        output = {"text": "hello world"}
+
+        async def run_stream(step_input: StepInput) -> AsyncIterator[StreamEvent]:
+            """Fail once, then let the test release the successful attempt."""
+            if step_input.attempt == 1:
+                yield StreamEvent(type="token", data={"delta": "first try"})
+                yield StreamEvent(type="error", result=StepResult(status="failed", error="timeout"))
+                return
+            yield StreamEvent(type="token", data={"delta": "hello"})
+            yield StreamEvent(type="token", data={"delta": " world"})
+            await finish_step.wait()
+            yield StreamEvent(type="complete", result=StepResult(status="completed", output=output))
+
+        async def on_text(key: str, attempt: int, delta: str) -> None:
+            """Record text exactly when the runner delivers it."""
+            await chunks.put((key, attempt, delta))
+
+        step_executor = mocker.MagicMock()
+        step_executor.run_stream.side_effect = run_stream
+        mocker.patch(
+            "cloud_agents.workflow.executor.graph_translator.get_step_executor",
+            return_value=step_executor,
+        )
+        input_data = _make_input(
+            [{"name": "reply", "output_key": "answer", "prompt": "test", "max_retries": 1}]
+        )
+        workflow_id = await runner.start(input_data, on_text=on_text)
+        task = runner._running[workflow_id]
+        try:
+            async with asyncio.timeout(5):
+                assert await chunks.get() == ("answer", 1, "first try")
+                assert await chunks.get() == ("answer", 2, "hello")
+                assert await chunks.get() == ("answer", 2, " world")
+            assert not task.done()
+            mock_store.update_step.assert_not_awaited()
+        finally:
+            finish_step.set()
+            await asyncio.wait_for(task, timeout=5)
+
+        assert step_executor.run_stream.call_count == 2
+        step_executor.run.assert_not_called()
+        assert transcript_store.save.await_count == 2
+        mock_store.update_step.assert_awaited_once_with(
+            workflow_id, "answer", status="completed", output=output, error=None
+        )
+        mock_store.mark_terminal.assert_awaited_once_with(workflow_id, "completed")
 
     @pytest.mark.asyncio
     async def test_start_duplicate_raises(

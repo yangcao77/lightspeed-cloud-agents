@@ -1,9 +1,12 @@
 """Tests for the Temporal-free step runner module."""
 
+import asyncio
+import json
 import os
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from pytest_mock import MockerFixture
 
@@ -83,6 +86,97 @@ class TestRunStep:
         result = await run_step(step_input, spawner=mock_spawner, attempt=1)
         assert result["status"] == "completed"
         assert result["output"] == {"response": "done", "summary": "done"}
+
+    @pytest.mark.parametrize("disconnect", [False, True])
+    async def test_executor_stream_lifecycle(
+        self, mock_spawner, step_input, mocker, disconnect
+    ) -> None:
+        """One live request delivers deltas and owns the pod until finish or cancellation."""
+        from cloud_agents.workflow.executor.step.base import StepInput
+        from cloud_agents.workflow.executor.step.sandbox import SandboxExecutor
+
+        finish = asyncio.Event()
+        requests = []
+
+        class GatedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"type":"token","delta":"first"}\n'
+                await finish.wait()
+                yield b'{"type":"token","delta":" second"}\n'
+                yield b'{"type":"result","status":200,"body":{"success":true,"summary":"first second"}}\n'
+
+        def handle(request):
+            requests.append((request.method, request.url.path))
+            if request.method == "POST":
+                assert request.headers["accept"] == "application/x-ndjson"
+                assert json.loads(request.content)["query"] == "Check the cluster"
+                return httpx.Response(
+                    200, headers={"content-type": "application/x-ndjson"}, stream=GatedStream()
+                )
+            return httpx.Response(200, text='{"type":"result","data":{"input_tokens":2}}\n')
+
+        mocker.patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"})
+        mocker.patch(
+            "cloud_agents.workflow.core.step_runner.build_query_client_kwargs",
+            return_value={"transport": httpx.MockTransport(handle)},
+        )
+        stream = SandboxExecutor(spawner=mock_spawner).run_stream(
+            StepInput(
+                prompt="Check the cluster",
+                provider=step_input["provider"],
+                step_name="diagnose",
+                workflow_id="wf-1",
+            )
+        )
+        try:
+            first = await asyncio.wait_for(anext(stream), timeout=2)
+            assert (first.type, first.data) == ("token", {"delta": "first"})
+            mock_spawner.destroy.assert_not_called()
+            if not disconnect:
+                finish.set()
+                second, final = [event async for event in stream]
+                assert (second.type, second.data) == ("token", {"delta": " second"})
+                assert final.type == "complete"
+                assert final.result.output == {
+                    "response": "first second",
+                    "summary": "first second",
+                }
+                assert final.result.input_tokens == 2
+        finally:
+            await stream.aclose()
+        expected = [("POST", "/v1/agent/run")]
+        if not disconnect:
+            expected.append(("GET", "/v1/agent/events"))
+        assert requests == expected
+        mock_spawner.spawn.assert_awaited_once()
+        mock_spawner.destroy.assert_awaited_once()
+
+    async def test_older_sandbox_stream_uses_one_json_response(self) -> None:
+        """A sandbox that only supports JSON still executes once."""
+        from cloud_agents.workflow.core.step_runner import _stream_run
+
+        requests = []
+        body = {"success": True, "summary": "legacy"}
+
+        def handle(request):
+            requests.append(request)
+            return httpx.Response(200, json=body)
+
+        on_text = AsyncMock()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            result = await _stream_run(client, "http://sandbox/run", {}, {}, on_text)
+        assert result == (200, body)
+        assert len(requests) == 1
+        on_text.assert_not_awaited()
+
+    async def test_stream_ended_without_result_is_failure(self) -> None:
+        """A truncated stream cannot report successful completion."""
+        from cloud_agents.workflow.core.step_runner import _stream_run
+
+        response = httpx.Response(200, text='{"type":"token","delta":"partial"}\n')
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
+            with pytest.raises(RuntimeError, match="without a result"):
+                await _stream_run(client, "http://sandbox/run", {}, {}, AsyncMock())
 
     @pytest.mark.asyncio
     async def test_run_step_no_temporal_imports(self) -> None:

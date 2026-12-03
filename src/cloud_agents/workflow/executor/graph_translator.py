@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -36,11 +37,15 @@ from cloud_agents.workflow.executor.middleware import (
     TracingMiddleware,
     TranscriptMiddleware,
 )
+from cloud_agents.workflow.executor.step.base import StepResult as ExecutionResult
 from cloud_agents.workflow.executor.step.dispatch import get_step_executor
 
 logger = logging.getLogger(__name__)
 
 _tracer = get_tracer("cloud_agents.workflow.executor.graph_translator")
+
+
+TextCallback = Callable[[str, int, str], Awaitable[None]]
 
 
 @dataclass
@@ -110,6 +115,7 @@ def build_graph(
     approval_policy: Optional[dict[str, Any]] = None,
     user_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    on_text: TextCallback | None = None,
 ) -> tuple[Any, WorkflowGraphState]:
     """Translate a workflow definition dict into a pydantic-graph Graph.
 
@@ -124,6 +130,7 @@ def build_graph(
         spawner: Optional spawner for sandbox lifecycle.
         transcript_store: Optional transcript persistence store.
         approval_policy: Optional approval policy config.
+        on_text: Receives output key, one-based attempt, and text delta during execution.
 
     Returns:
         Tuple of (Graph, WorkflowGraphState).
@@ -188,7 +195,7 @@ def build_graph(
         if step_type == "human-approval":
             node = _build_approval_step(builder, step_name, step)
         else:
-            node = _build_agent_step(builder, step_name, step)
+            node = _build_agent_step(builder, step_name, on_text)
 
         step_nodes.append(node)
 
@@ -242,7 +249,7 @@ def _interpolate_step_text(template: str, wf_state: WorkflowState) -> str:
 def _build_agent_step(
     builder: GraphBuilder,
     step_name: str,
-    step: dict[str, Any],
+    on_text: TextCallback | None,
 ) -> Any:
     """Create an agent step node that calls step_runner.run_step."""
 
@@ -342,12 +349,23 @@ def _build_agent_step(
 
         attempt_number = 0
 
-        async def attempt() -> Any:
+        async def attempt() -> ExecutionResult:
             """Run one executor attempt."""
             nonlocal attempt_number
             attempt_number += 1
             step_input.attempt = attempt_number
-            return await wrapped.run(step_input)
+            if on_text is None:
+                return await wrapped.run(step_input)
+
+            final_result = None
+            async for event in wrapped.run_stream(step_input):
+                if event.type == "token":
+                    await on_text(output_key, attempt_number, event.data["delta"])
+                elif event.type in ("complete", "error"):
+                    final_result = event.result
+            if final_result is None:
+                return ExecutionResult(status="failed", error="Step stream ended without a result")
+            return final_result
 
         exec_result = await run_with_retries(
             attempt,

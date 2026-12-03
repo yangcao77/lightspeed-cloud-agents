@@ -640,3 +640,93 @@ class TestExecutionContextPayload:
             )
         )
         assert payload["execution_context"] == {"env": "staging"}
+
+
+@pytest.mark.asyncio
+async def test_subprocess_stream_arrives_before_child_finishes(tmp_path, monkeypatch) -> None:
+    """Exercise the real parent and child protocol with a gated, offline provider."""
+    import asyncio
+    import sys
+    from textwrap import dedent
+
+    from cloud_agents.workflow.executor.step import subprocess_exec
+    from cloud_agents.workflow.executor.step.base import StepInput
+
+    release = tmp_path / "release"
+    (tmp_path / "gated_child.py").write_text(dedent("""
+        import asyncio
+        import os
+        from pathlib import Path
+        from pydantic_ai.models.function import FunctionModel
+        from cloud_agents.workflow.executor.step import direct, subprocess_child
+
+        async def chunks(messages, info):
+            assert info.model_settings["max_tokens"] == 100
+            print('private child diagnostic', flush=True)
+            yield "First"
+            while not Path(os.environ["RELEASE_STEP"]).exists():
+                await asyncio.sleep(0.01)
+            yield " next"
+
+        direct.to_model_string = lambda _: FunctionModel(stream_function=chunks)
+        subprocess_child.main()
+    """))
+    monkeypatch.setenv("RELEASE_STEP", str(release))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), *sys.path]))
+    monkeypatch.setattr(subprocess_exec, "_CHILD_MODULE", "gated_child")
+    stream = subprocess_exec.SubprocessExecutor().run_stream(
+        StepInput(
+            prompt="test",
+            provider={"name": "openai", "modelConfig": {"maxTokens": 100}},
+        )
+    )
+    try:
+        async with asyncio.timeout(20):
+            event = await anext(stream)
+            assert event.type == "token"
+            assert event.data == {"delta": "First"}
+            release.touch()
+            second, terminal = [event async for event in stream]
+    finally:
+        await stream.aclose()
+    assert second.data == {"delta": " next"}
+    assert terminal.type == "complete"
+    assert terminal.result.output == {"response": "First next"}
+    assert (
+        terminal.result.transcript[0]["data"]["output_tokens"] == terminal.result.output_tokens > 0
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False], ids=["closed", "timed-out"])
+async def test_stream_reaps_stalled_child(tmp_path, monkeypatch, cancel) -> None:
+    """A child blocked after the first frame is killed on disconnect or timeout."""
+    import asyncio
+    import sys
+    from textwrap import dedent
+
+    from cloud_agents.workflow.executor.step import subprocess_exec
+    from cloud_agents.workflow.executor.step.base import StepInput
+
+    (tmp_path / "stalled_child.py").write_text(dedent("""
+        import json, os, sys, time
+        sys.stdin.read()
+        print(json.dumps({"type": "token", "data": {"delta": str(os.getpid())}}), flush=True)
+        time.sleep(120)
+    """))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), *sys.path]))
+    monkeypatch.setattr(subprocess_exec, "_CHILD_MODULE", "stalled_child")
+    stream = subprocess_exec.SubprocessExecutor().run_stream(
+        StepInput(prompt="test", provider={}, timeout_seconds=20 if cancel else 1)
+    )
+    async with asyncio.timeout(5):
+        first = await anext(stream)
+        pid = int(first.data["delta"])
+        if cancel:
+            await stream.aclose()
+        else:
+            (terminal,) = [event async for event in stream]
+            assert terminal.type == "error"
+            assert "timed out" in terminal.result.error
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
